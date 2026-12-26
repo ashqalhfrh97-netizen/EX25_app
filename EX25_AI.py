@@ -16,6 +16,8 @@ import asyncio
 import json
 import os
 import sqlite3
+import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -23,9 +25,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 APP_NAME = "EX25 AI — ACKERMAN"
@@ -34,6 +36,9 @@ DB_PATH = DATA_DIR / "ackerman.db"
 AI_API_KEY = os.getenv("AI_API_KEY", "")
 AI_BASE_URL = os.getenv("AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
 AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini")
+ALLOWED_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "http://localhost:8000").split(",") if origin.strip()]
+RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
+RATE_LIMIT_MAX_REQUESTS = int(os.getenv("RATE_LIMIT_MAX_REQUESTS", "60"))
 SYSTEM_PROMPT = os.getenv(
     "AI_SYSTEM_PROMPT",
     "أنت أكرمان، المساعد الذكي الخاص بـ EX25 AI. أجب بالعربية افتراضياً، "
@@ -44,11 +49,48 @@ SYSTEM_PROMPT = os.getenv(
 app = FastAPI(title=APP_NAME, version="2.0.0", description="EX25 AI personal assistant")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE"],
-    allow_headers=["*"]
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Request-ID"]
 )
+
+_rate_lock = threading.Lock()
+_rate_buckets: dict[str, list[float]] = {}
+
+
+def client_identity(request: Request) -> str:
+    # Do not trust arbitrary forwarded headers unless a trusted proxy is configured.
+    return request.client.host if request.client else "unknown"
+
+
+def rate_limited(identity: str, path: str) -> bool:
+    now_ts = time.monotonic()
+    key = f"{identity}:{path}"
+    with _rate_lock:
+        recent = [stamp for stamp in _rate_buckets.get(key, []) if now_ts - stamp < RATE_LIMIT_WINDOW]
+        if len(recent) >= RATE_LIMIT_MAX_REQUESTS:
+            _rate_buckets[key] = recent
+            return True
+        recent.append(now_ts)
+        _rate_buckets[key] = recent
+        if len(_rate_buckets) > 10_000:
+            expired = [bucket for bucket, stamps in _rate_buckets.items() if not stamps or now_ts - stamps[-1] >= RATE_LIMIT_WINDOW]
+            for bucket in expired[:2_000]:
+                _rate_buckets.pop(bucket, None)
+        return False
+
+
+@app.middleware("http")
+async def security_middleware(request: Request, call_next):
+    if request.url.path.startswith("/api/") and rate_limited(client_identity(request), request.url.path):
+        return JSONResponse({"detail": "طلبات كثيرة جدًا، حاول لاحقًا"}, status_code=429, headers={"Retry-After": str(RATE_LIMIT_WINDOW)})
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store" if request.url.path.startswith("/api/") else "no-cache"
+    return response
 
 
 def now() -> str:
